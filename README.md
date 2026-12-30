@@ -2,17 +2,6 @@
 
 English | [简体中文](README-CN.md)
 
-Small XML DOM parser and serializer with entity handling.
+Bounded XML 1.0 **subset**, no network, filesystem or entity expansion. Parse returns Doc.Ok/Root/Error; on failure Root is empty. UTF-8 text with XML line ending normalization; optional initial BOM and exact declarations version="1.0" (single/double quoted) or version="1.0" encoding="UTF-8" (double quoted). ASCII names [A-Za-z_][A-Za-z0-9_.-]* (≤256), attributes quoted, five predefined and numeric valid XML scalar entities (reference ≤16 characters), comments, element-only or text-only DOM. Reject DTD/external entities, arbitrary PI, CDATA, namespace syntax, unknown entities, duplicate attributes, invalid names/controls, mixed non-whitespace text + children, trailing content, malformed comments/quotes; raw attr tabs/newlines reject, numeric references retain values. Leaf text preserved exactly after line normalization; formatting whitespace around children discarded. Input/output 1MiB UTF-8, depth32, 4096 nodes, 64 attrs/node. Attr reads exact values; FindChildIndex avoids copying, FindChild returns independently owned matching subtree (max1MiB copied text/name/attrs, same depth/node limits) or empty. SerializeChecked(n,maxBytes) typed Ok/Text/Error validates structure/escaping/bounds, Serialize convenience returns empty on failure. No full XML, XSD, namespaces, XPath or mixed-content claim.
 
-## APIs
-
-- `Parse` returns element tree with attributes, children and text
-- Entity decode/encode (`&amp;`, `&lt;`, etc.)
-- `Serialize` round-trips cleanly
-
-## Test
-
-```bash
-wang test libraries/wang-xml/tests/*.test.wang
-wang test --native libraries/wang-xml/tests/*.test.wang
-```
+Use consumer alias `XmlCodec` and `import XmlCodec;` (distribution ID unchanged). Main version 0.2.0 corrects legacy invalid input behavior; prior tags unchanged. Actual CWANG=0 strict compiler 19f2689062bb47d7bda30414ebe1b4c352696c47faf16c166d863b6e27d1cc55 root/test ownership strict and primary VM4/4, no new native/platform claim.

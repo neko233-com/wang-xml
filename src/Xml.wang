@@ -1,0 +1,248 @@
+// Strict bounded XML 1.0 subset: ASCII names, attrs, element-only or
+// text-only nodes, comments and exact optional UTF-8 declaration.
+import Utf8;
+
+pub class Node { Name:string; Text:string; Attrs:Map<string,string>; Children:List<Node>; }
+pub class Doc { Ok:bool; Root:Node; Error:string; }
+pub class Serialized { Ok:bool; Text:string; Error:string; }
+class EntityText { Ok:bool; Text:string; }
+
+fn EmptyNode()->Node{return new Node{Name:"",Text:"",Attrs:Map.New(),Children:List.New()};}
+fn IsSpace(c:string)->bool{return c==" "||c=="\t"||c=="\n"||c=="\r";}
+fn OnlySpace(text:string)->bool{for i in 0..text.Len(){if(!IsSpace(text.Substr(i,1))){return false;}}return true;}
+fn NameStart(c:string)->bool{return (c>="A"&&c<="Z")||(c>="a"&&c<="z")||c=="_";}
+fn NamePart(c:string)->bool{return NameStart(c)||(c>="0"&&c<="9")||c=="-"||c==".";}
+fn ValidName(name:string)->bool{
+    if(name==""||name.Len()>256||!NameStart(name.Substr(0,1))){return false;}
+    for i in 1..name.Len(){if(!NamePart(name.Substr(i,1))){return false;}}return true;
+}
+fn ValidPoint(p:int64)->bool{return p==9||p==10||p==13||(p>=32&&p<=55295)||(p>=57344&&p<=65533)||(p>=65536&&p<=1114111);}
+fn ValidText(text:string)->bool{
+    if(text.Len()>1048576||text.Contains("\u{fffe}")||text.Contains("\u{ffff}")){return false;}
+    const data=text.AsBytes();if(data.Len()>1048576||!Utf8.valid(data)){return false;}
+    for i in 0..data.Len(){const b=data[i];if(b<32&&b!=9&&b!=10&&b!=13){return false;}}
+    return true;
+}
+fn InvalidEntity()->EntityText{return new EntityText{Ok:false,Text:""};}
+fn Entity(name:string)->EntityText{
+    if(name=="amp"){return new EntityText{Ok:true,Text:"&"};}
+    if(name=="lt"){return new EntityText{Ok:true,Text:"<"};}
+    if(name=="gt"){return new EntityText{Ok:true,Text:">"};}
+    if(name=="quot"){return new EntityText{Ok:true,Text:"\""};}
+    if(name=="apos"){return new EntityText{Ok:true,Text:"'"};}
+    if(!name.StartsWith("#")){return InvalidEntity();}
+    var i:int32=1;var radix:int64=10;
+    if(name.StartsWith("#x")){i=2;radix=16;}
+    if(i>=name.Len()){return InvalidEntity();}
+    var point:int64=0;
+    const digits="0123456789abcdef";
+    while(i<name.Len()){
+        const n=digits.IndexOf(name.Substr(i,1).ToLower()) as int64;
+        if(n<0||n>=radix||point>(1114111-n)/radix){return InvalidEntity();}
+        point=point*radix+n;i+=1;
+    }
+    if(!ValidPoint(point)){return InvalidEntity();}
+    return new EntityText{Ok:true,Text:Utf8.encode(point as int32).AsString()};
+}
+fn DecodeEntities(text:string)->EntityText{
+    const parts:List<string> = List.New();var i:int32=0;var start:int32=0;
+    while(i<text.Len()){
+        if(text.Substr(i,1)!="&"){i+=1;continue;}
+        if(i>start){parts.Push(text.Substr(start,i-start));}
+        var end=i+1;
+        while(end<text.Len()&&end-i<=16&&text.Substr(end,1)!=";"){end+=1;}
+        if(end>=text.Len()||end-i>16||text.Substr(end,1)!=";"){return InvalidEntity();}
+        const decoded=Entity(text.Substr(i+1,end-i-1));
+        if(!decoded.Ok){return InvalidEntity();}
+        parts.Push(decoded.Text);i=end+1;start=i;
+    }
+    if(start<text.Len()){parts.Push(text.Substr(start,text.Len()-start));}
+    return new EntityText{Ok:true,Text:parts.Join("")};
+}
+
+class Parser {
+    Src:string; Pos:int32; Err:string; Nodes:int32;
+    fn Peek()->string{if(self.Pos>=self.Src.Len()){return "";}return self.Src.Substr(self.Pos,1);}
+    fn At(text:string)->bool{return self.Pos+text.Len()<=self.Src.Len()&&self.Src.Substr(self.Pos,text.Len())==text;}
+    fn SkipWs()->int32{const start=self.Pos;while(IsSpace(self.Peek())){self.Pos+=1;}return self.Pos-start;}
+    fn SkipComment(){
+        self.Pos+=4;const start=self.Pos;
+        while(self.Pos<self.Src.Len()&&!self.At("-->")){
+            if(self.At("--")){self.Err="invalid_comment";return;}self.Pos+=1;
+        }
+        if(!self.At("-->")){self.Err="unterminated_comment";return;}
+        if(self.Pos>start&&self.Src.Substr(self.Pos-1,1)=="-"){self.Err="invalid_comment";return;}
+        self.Pos+=3;
+    }
+    fn SkipMisc(){
+        self.SkipWs();while(self.At("<!--")&&self.Err==""){self.SkipComment();self.SkipWs();}
+    }
+    fn ReadName()->string{
+        if(!NameStart(self.Peek())){return "";}
+        const start=self.Pos;self.Pos+=1;
+        while(NamePart(self.Peek())){self.Pos+=1;if(self.Pos-start>256){self.Err="name_limit";return "";}}
+        return self.Src.Substr(start,self.Pos-start);
+    }
+    fn ParseElement(depth:int32)->Node{
+        const node=EmptyNode();
+        if(depth>32||self.Nodes>=4096){self.Err="element_limit";return node;}
+        if(self.At("<!")||self.At("<?")){self.Err="unsupported_markup";return node;}
+        if(!self.At("<")){self.Err="expected_lt";return node;}
+        self.Nodes+=1;self.Pos+=1;node.Name=self.ReadName();
+        if(node.Name==""){self.Err="invalid_name";return node;}
+        while(self.Err==""){
+            const spaces=self.SkipWs();
+            if(self.At("/>")){self.Pos+=2;return node;}
+            if(self.At(">")){self.Pos+=1;break;}
+            if(spaces==0){self.Err="missing_attr_separator";return node;}
+            const key=self.ReadName();
+            if(key==""){self.Err="bad_attr";return node;}
+            if(node.Attrs.Has(key)){self.Err="duplicate_attr";return node;}
+            if(node.Attrs.Len()>=64){self.Err="attribute_limit";return node;}
+            self.SkipWs();if(!self.At("=")){self.Err="missing_equals";return node;}self.Pos+=1;self.SkipWs();
+            const quote=self.Peek();
+            if(quote!="\""&&quote!="'"){self.Err="unquoted_attr";return node;}
+            self.Pos+=1;const start=self.Pos;
+            while(self.Peek()!=""&&self.Peek()!=quote){
+                const c=self.Peek();
+                if(c=="<"||c=="\n"||c=="\r"||c=="\t"){self.Err="invalid_attr_character";return node;}
+                self.Pos+=1;
+            }
+            if(self.Peek()!=quote){self.Err="unterminated_attr";return node;}
+            const decoded=DecodeEntities(self.Src.Substr(start,self.Pos-start));
+            if(!decoded.Ok){self.Err="invalid_entity";return node;}
+            node.Attrs.Set(key,decoded.Text);self.Pos+=1;
+        }
+        const text:List<string> = List.New();
+        while(self.Err==""){
+            if(self.Peek()==""){self.Err="unclosed_"+node.Name;return node;}
+            if(self.At("<!--")){self.SkipComment();continue;}
+            if(self.At("</")){
+                self.Pos+=2;const close=self.ReadName();self.SkipWs();
+                if(close!=node.Name){self.Err="mismatched_"+node.Name;return node;}
+                if(!self.At(">")){self.Err="bad_close";return node;}self.Pos+=1;
+                const content=text.Join("");
+                if(node.Children.Len()>0&&!OnlySpace(content)){self.Err="unsupported_mixed_content";return node;}
+                if(node.Children.Len()==0){node.Text=content;}
+                return node;
+            }
+            if(self.At("<")){
+                const child=self.ParseElement(depth+1);
+                if(self.Err!=""){return node;}
+                node.Children.Push(child);
+            }else{
+                const start=self.Pos;while(self.Peek()!=""&&self.Peek()!="<"){self.Pos+=1;}
+                const raw=self.Src.Substr(start,self.Pos-start);
+                if(raw.Contains("]]>")){self.Err="invalid_text";return node;}
+                const decoded=DecodeEntities(raw);
+                if(!decoded.Ok){self.Err="invalid_entity";return node;}
+                text.Push(decoded.Text);
+            }
+        }
+        return node;
+    }
+    fn Declaration(){
+        if(self.At("\u{feff}")){self.Pos+=1;}
+        const a="<?xml version=\"1.0\"?>";
+        const b="<?xml version='1.0'?>";
+        const c="<?xml version=\"1.0\" encoding=\"UTF-8\"?>";
+        if(self.At(a)){self.Pos+=a.Len();}else if(self.At(b)){self.Pos+=b.Len();}else if(self.At(c)){self.Pos+=c.Len();}
+        else if(self.At("<?xml")){self.Err="unsupported_declaration";}
+    }
+}
+
+fn Failure(error:string)->Doc{return new Doc{Ok:false,Root:EmptyNode(),Error:error};}
+pub fn Parse(text:string)->Doc{
+    if(!ValidText(text)){return Failure("invalid_or_oversized_input");}
+    const parser=new Parser{Src:text.Replace("\r\n","\n").Replace("\r","\n"),Pos:0,Err:"",Nodes:0};
+    parser.Declaration();if(parser.Err!=""){return Failure(parser.Err);}
+    parser.SkipMisc();if(parser.Err!=""){return Failure(parser.Err);}
+    const root=parser.ParseElement(1);
+    if(parser.Err!=""){return Failure(parser.Err);}
+    parser.SkipMisc();if(parser.Err!=""){return Failure(parser.Err);}
+    if(parser.Pos<parser.Src.Len()){return Failure("trailing_content");}
+    return new Doc{Ok:true,Root:root,Error:""};
+}
+pub fn Attr(n:Node,name:string,fallback:string)->string{if(!n.Attrs.Has(name)){return fallback;}return n.Attrs.Get(name);}
+
+// Owner-safe index avoids copying when the caller can inspect at its own node.
+pub fn FindChildIndex(n:Node,name:string)->int32{
+    if(n.Children.Len()>4096){return -1;}
+    for i in 0..n.Children.Len(){if(n.Children.Get(i).Name==name){return i;}}return -1;
+}
+class Cloner {
+    Ok:bool; Count:int32; Remaining:int32;
+    fn Take(value:string)->bool{
+        if(value.Len()>self.Remaining){return false;}
+        const size=value.AsBytes().Len();if(size>self.Remaining){return false;}self.Remaining-=size;return true;
+    }
+    fn Copy(n:Node,depth:int32)->Node{
+        const out=EmptyNode();
+        if(!self.Ok||depth>32||self.Count>=4096||n.Attrs.Len()>64||!self.Take(n.Name)||!self.Take(n.Text)){
+            self.Ok=false;return out;
+        }
+        self.Count+=1;out.Name=n.Name;out.Text=n.Text;
+        const keys=n.Attrs.Keys();
+        for i in 0..keys.Len(){
+            const key=keys[i];const value=n.Attrs.Get(key);
+            if(!self.Take(key)||!self.Take(value)){self.Ok=false;return out;}
+            out.Attrs.Set(key,value);
+        }
+        for i in 0..n.Children.Len(){
+            const child=self.Copy(n.Children.Get(i),depth+1);
+            if(!self.Ok){return out;}out.Children.Push(child);
+        }
+        return out;
+    }
+}
+// Legacy convenience now returns an independent bounded subtree, not a borrow.
+pub fn FindChild(n:Node,name:string)->Node{
+    const i=FindChildIndex(n,name);if(i<0){return EmptyNode();}
+    const cloner=new Cloner{Ok:true,Count:0,Remaining:1048576};
+    const copy=cloner.Copy(n.Children.Get(i),1);
+    if(!cloner.Ok){return EmptyNode();}return copy;
+}
+fn EscapeText(text:string)->string{return text.Replace("&","&amp;").Replace("<","&lt;").Replace(">","&gt;").Replace("\r","&#13;");}
+fn EscapeAttr(text:string)->string{return EscapeText(text).Replace("\"","&quot;").Replace("\t","&#9;").Replace("\n","&#10;");}
+
+class Writer {
+    Parts:List<string>; Remaining:int32; Count:int32; Error:string;
+    fn Push(text:string){
+        if(self.Error!=""){return;}
+        if(text.Len()>self.Remaining){self.Error="output_too_large";return;}
+        const size=text.AsBytes().Len();if(size>self.Remaining){self.Error="output_too_large";return;}
+        self.Remaining-=size;self.Parts.Push(text);
+    }
+    fn Write(n:Node,depth:int32){
+        if(self.Error!=""){return;}
+        if(depth>32||self.Count>=4096||n.Attrs.Len()>64){self.Error="element_limit";return;}
+        if(!ValidName(n.Name)||!ValidText(n.Text)){self.Error="invalid_node";return;}
+        if(n.Children.Len()>0&&n.Text!=""){self.Error="unsupported_mixed_content";return;}
+        self.Count+=1;self.Push("<"+n.Name);
+        const keys=n.Attrs.Keys();
+        for i in 0..keys.Len(){
+            if(self.Error!=""){return;}
+            const key=keys[i];const value=n.Attrs.Get(key);
+            if(!ValidName(key)||!ValidText(value)){self.Error="invalid_attribute";return;}
+            if(value.Len()>self.Remaining){self.Error="output_too_large";return;}
+            self.Push(" "+key+"=\""+EscapeAttr(value)+"\"");
+        }
+        if(n.Children.Len()==0&&n.Text==""){self.Push("/>");return;}
+        self.Push(">");
+        if(n.Text.Len()>self.Remaining){self.Error="output_too_large";return;}
+        self.Push(EscapeText(n.Text));
+        for i in 0..n.Children.Len(){
+            if(self.Error!=""){return;}
+            self.Write(n.Children.Get(i),depth+1);
+        }
+        self.Push("</"+n.Name+">");
+    }
+}
+pub fn SerializeChecked(n:Node,maximumBytes:int32)->Serialized{
+    if(maximumBytes<0||maximumBytes>1048576){return new Serialized{Ok:false,Text:"",Error:"invalid_limit"};}
+    const writer=new Writer{Parts:List.New(),Remaining:maximumBytes,Count:0,Error:""};
+    writer.Write(n,1);
+    if(writer.Error!=""){return new Serialized{Ok:false,Text:"",Error:writer.Error};}
+    return new Serialized{Ok:true,Text:writer.Parts.Join(""),Error:""};
+}
+pub fn Serialize(n:Node)->string{return SerializeChecked(n,1048576).Text;}

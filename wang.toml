@@ -1,7 +1,7 @@
 [package]
 name = "wang-xml"
-version = "0.1.0"
-entry = "src/lib.wang"
+version = "0.2.0"
+entry = "src/Xml.wang"
 description = "Safe XML subset parser/DOM and serializer for Wang"
 authors = ["Neko"]
 

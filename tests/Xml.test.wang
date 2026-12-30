@@ -1,21 +1,45 @@
-import "../src/lib.wang" as xml;
+import "../src/Xml.wang" as XmlCodec;
 
 @Test
 fn parses_elements_attrs_entities_and_comments(){
-    let d = xml.Parse("<?xml version=\"1.0\"?><root id=\"1\"><!-- skip --><item>a &amp; b</item><empty/></root>");
+    const d = XmlCodec.Parse("<?xml version=\"1.0\"?><root id=\"1\"><!-- skip --><item>a &amp; b</item><empty/></root>");
     Assert(d.Ok);
     AssertEq(d.Root.Name, "root");
-    AssertEq(xml.Attr(d.Root, "id", ""), "1");
+    AssertEq(XmlCodec.Attr(d.Root, "id", ""), "1");
     AssertEq(d.Root.Children.Len(), 2);
-    AssertEq(xml.FindChild(d.Root, "item").Text, "a & b");
-    AssertEq(xml.FindChild(d.Root, "empty").Name, "empty");
-    AssertEq(xml.Serialize(d.Root), "<root id=\"1\"><item>a &amp; b</item><empty/></root>");
+    AssertEq(XmlCodec.FindChild(d.Root, "item").Text, "a & b");
+    AssertEq(XmlCodec.FindChild(d.Root, "empty").Name, "empty");
+    AssertEq(XmlCodec.Serialize(d.Root), "<root id=\"1\"><item>a &amp; b</item><empty/></root>");
 }
 
 @Test
 fn rejects_bad_xml(){
-    Assert(!xml.Parse("<a><b></a>").Ok);
-    Assert(!xml.Parse("<a x=1/>").Ok);
-    Assert(!xml.Parse("<a>").Ok);
-    Assert(!xml.Parse("<a/><b/>").Ok);
+    Assert(!XmlCodec.Parse("<a><b></a>").Ok);
+    Assert(!XmlCodec.Parse("<a x=1/>").Ok);
+    Assert(!XmlCodec.Parse("<a>").Ok);
+    Assert(!XmlCodec.Parse("<a/><b/>").Ok);
+}
+
+@Test
+fn EntitiesExactTextAndIndependentChild() {
+    const doc=XmlCodec.Parse("<a><b x=\"&#9;&quot;\">  茶&#x25ad7;&lt;&amp;&#13; </b></a>");
+    Assert(doc.Ok);AssertEq(XmlCodec.FindChildIndex(doc.Root,"b"),0);
+    const b=XmlCodec.FindChild(doc.Root,"b");
+    AssertEq(b.Text,"  茶𥫗<&\r ");AssertEq(XmlCodec.Attr(b,"x",""),"\t\"");
+    b.Text="changed";AssertEq(doc.Root.Children.Get(0).Text,"  茶𥫗<&\r ");
+    const serialized=XmlCodec.SerializeChecked(doc.Root,1024);Assert(serialized.Ok);
+    const back=XmlCodec.Parse(serialized.Text);Assert(back.Ok);
+    AssertEq(back.Root.Children.Get(0).Text,doc.Root.Children.Get(0).Text);
+    AssertEq(XmlCodec.Attr(back.Root.Children.Get(0),"x",""),"\t\"");
+    AssertEq(XmlCodec.SerializeChecked(doc.Root,2).Error,"output_too_large");
+    const layout=XmlCodec.Parse("<a>\n <b/>\n</a>");
+    Assert(layout.Ok);AssertEq(layout.Root.Text,"");AssertEq(layout.Root.Children.Len(),1);
+}
+@Test
+fn StrictMarkupAndNoPartialTree() {
+    for raw in ["<!DOCTYPE x [<!ENTITY e SYSTEM 'file:///x'>]><x>&e;</x>","<a>&unknown;</a>","<a>&#0;</a>","<a>&#xD800;</a>","<a>&#x110000;</a>","<a>&amp</a>","<a x='1' x='2'/>","<a x='1'y='2'/>","<a x='<bad'/>","<1a/>","<a:b/>","<a>before<b/>after</a>","<a/><!--bad--","<a/><!--x--y-->","<a><?fake a?></a>","<a>]]></a>","<a>\u{0}</a>"]{
+        const bad=XmlCodec.Parse(raw);Assert(!bad.Ok);AssertEq(bad.Root.Name,"");
+    }
+    var deep="";for i in 0..33{deep+="<a>";}for i in 0..33{deep+="</a>";}
+    AssertEq(XmlCodec.Parse(deep).Error,"element_limit");
 }
